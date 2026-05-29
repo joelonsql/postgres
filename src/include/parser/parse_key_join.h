@@ -23,5 +23,7 @@ extern void transformAndValidateKeyJoin(ParseState *pstate, JoinExpr *j,
 extern bool storedNodeContainsKeyJoin(Node *node);
 extern void rejectKeyJoinsForEPQ(Query *query, bool locked_from_parent);
 extern void copyKeyJoinProofDependencies(Node *dst, Node *src);
+extern void revalidateStoredKeyJoinProofsInNode(Node *node);
+extern bool keyJoinExecutableFormUnchanged(Node *stored, Node *revalidated);
 
 #endif							/* PARSE_KEY_JOIN_H */
