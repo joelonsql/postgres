@@ -42,6 +42,7 @@
 #include "parser/parse_cte.h"
 #include "parser/parse_expr.h"
 #include "parser/parse_func.h"
+#include "parser/parse_key_join.h"
 #include "parser/parse_merge.h"
 #include "parser/parse_oper.h"
 #include "parser/parse_param.h"
@@ -440,6 +441,8 @@ transformStmt(ParseState *pstate, Node *parseTree)
 	/* Mark as original query until we learn differently */
 	result->querySource = QSRC_ORIGINAL;
 	result->canSetTag = true;
+	if (result->commandType != CMD_UTILITY)
+		rejectKeyJoinsForEPQ(result, pstate->p_locked_from_parent);
 
 	return result;
 }
@@ -3174,6 +3177,9 @@ transformCreateTableAsStmt(ParseState *pstate, CreateTableAsStmt *stmt)
 {
 	Query	   *result;
 	Query	   *query;
+
+	if (stmt->objtype == OBJECT_MATVIEW)
+		pstate->p_creating_stored_object = true;
 
 	/* transform contained query, not allowing SELECT INTO */
 	query = transformStmt(pstate, stmt->query);
