@@ -16,6 +16,7 @@
 #include "postgres.h"
 
 #include "access/transam.h"
+#include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
@@ -3830,6 +3831,29 @@ extract_query_dependencies_walker(Node *node, PlannerInfo *context)
 		/* And recurse into the query's subexpressions */
 		return query_tree_walker(query, extract_query_dependencies_walker,
 								 context, 0);
+	}
+	if (IsA(node, JoinExpr))
+	{
+		JoinExpr   *join = castNode(JoinExpr, node);
+
+		/*
+		 * expression_tree_walker does not visit keyJoin, since the proof is
+		 * parser metadata rather than an executable expression.  Its function
+		 * dependencies nevertheless affect whether the unplanned query is
+		 * still valid.  In particular, omitted function arguments can contain
+		 * calls that appear nowhere in the executable query tree.
+		 */
+		if (join->keyJoin != NULL)
+		{
+			KeyJoinNode *key_join = castNode(KeyJoinNode, join->keyJoin);
+
+			foreach_node(KeyJoinProofDependency, dep,
+						 key_join->proofDependencies)
+			{
+				if (dep->classId == ProcedureRelationId)
+					record_plan_function_dependency(context, dep->objectId);
+			}
+		}
 	}
 	/* Extract function dependencies and check for regclass Consts */
 	fix_expr_common(context, node);
