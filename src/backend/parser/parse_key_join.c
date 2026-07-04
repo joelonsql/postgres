@@ -48,6 +48,7 @@
 #include "nodes/nodeFuncs.h"
 #include "nodes/parsenodes.h"
 #include "optimizer/optimizer.h"
+#include "parser/parse_agg.h"
 #include "parser/parse_coerce.h"
 #include "parser/parse_key_join.h"
 #include "parser/parse_relation.h"
@@ -159,6 +160,22 @@ typedef struct KeyJoinFactContext
 	KeyJoinQueryStack *query_stack;
 } KeyJoinFactContext;
 
+/*
+ * KeyJoinRowCollapse
+ *
+ *		What one GROUP BY or DISTINCT clause groups by.  Such a clause can
+ *		remove rows, so a key above it is still known to contain every
+ *		referenced row only if one of position_sets (one per grouping set)
+ *		is that key.  Otherwise the rejection DETAIL names the clause given
+ *		by "reason".
+ */
+typedef struct KeyJoinRowCollapse
+{
+	KeyJoinInactiveReason reason;	/* KJI_GROUP_BY or KJI_DISTINCT */
+	bool		grouping_sets;	/* GROUPING SETS, ROLLUP, or CUBE? */
+	List	   *position_sets;		/* list of lists of KeyJoinKeyPosition */
+} KeyJoinRowCollapse;
+
 static bool find_key_join_match(RangeTblEntry *referencing_rte,
 								RangeTblEntry *referenced_rte,
 								List *referencing_attnums,
@@ -190,8 +207,10 @@ static void project_key_join_facts_from_rte(KeyJoinSurfaceFacts *dst,
 											KeyJoinInactiveReason unique_inact_reason,
 											bool preserve_rowcoverage,
 											bool filter_present,
+											List *rowcoverage_key_position_sets,
 											List *extra_unique_deps,
 											KeyJoinInactiveReason inact_reason);
+static List *make_rowcollapse_key_positions(Query *query, List *clauses);
 static List *map_var_to_jtnode_surface(Query *query, Node *jtnode,
 									   Index varno, AttrNumber attno);
 static void compute_join_output_facts(JoinExpr *j, Index left_rtindex,
@@ -226,6 +245,8 @@ static bool select_key_position_parts(List *selected_attnums,
 									  List *keyPositions, List *baseAttnums,
 									  List **selected_base_attnums,
 									  List **selected_key_positions);
+static bool rowcollapse_preserves_rowcoverage(List *rowcoverage_key_positions,
+											  KeyJoinRowCollapse *rowcollapse);
 static int	key_position_index_for_attnum(List *keyPositions, int attno);
 static bool key_position_identity_lists_equal(List *left, List *right);
 static bool key_position_identity_equal(KeyJoinKeyPosition *left,
@@ -859,6 +880,7 @@ find_key_join_match(RangeTblEntry *referencing_rte,
 		{
 			List	   *unique_base;
 			List	   *unique_key_positions;
+			bool		catalog_unique;
 
 			if (uniqfact->kind != KJF_UNIQUE)
 				continue;
@@ -879,12 +901,15 @@ find_key_join_match(RangeTblEntry *referencing_rte,
 					inactive_unique = uniqfact;
 				continue;
 			}
+			catalog_unique = OidIsValid(uniqfact->relid);
+
 			/*
-			 * The unique fact has to be on the same relation the FK fact
-			 * targets; without that, condition 1 doesn't hold over the
-			 * relevant rows.
+			 * A catalog-backed unique fact has to be on the same relation the
+			 * FK fact targets; without that, condition 1 doesn't hold over
+			 * the relevant rows.
 			 */
-			if (uniqfact->relid != fkfact->referencedRelid)
+			if (catalog_unique &&
+				uniqfact->relid != fkfact->referencedRelid)
 				continue;
 			if (reached < REQ_UNIQUE)
 				reached = REQ_UNIQUE;
@@ -932,7 +957,8 @@ find_key_join_match(RangeTblEntry *referencing_rte,
 				 */
 				if (coverage->relid != fkfact->referencedRelid)
 					continue;
-				Assert(int_lists_same_members(coverage_base, unique_base));
+				Assert(!catalog_unique ||
+					   int_lists_same_members(coverage_base, unique_base));
 				Assert(int_lists_same_members(coverage->baseAttnums,
 											  coverage_base));
 				if (reached < REQ_COVERAGE)
@@ -1196,6 +1222,121 @@ select_key_position_parts(List *selected_attnums, List *keyPositions,
 	if (selected_key_positions != NULL)
 		*selected_key_positions = position_result;
 	return true;
+}
+
+/*
+ * rowcollapse_set_preserves_rowcoverage
+ *
+ *		Return true if one GROUP BY or DISTINCT key alternative preserves one
+ *		existing row-coverage fact.
+ *
+ *		Every projected row-coverage key position must appear in the
+ *		grouped/distinct key under the same identity.  Nullable referenced
+ *		rows are excluded from the referenced multiset, so collapsing
+ *		null-containing referenced rows cannot remove a value required by an
+ *		all-non-null referencing key.  Extra row-collapse columns do not merge
+ *		distinct covered key values.
+ *
+ *		Grouping sets null each grouped column separately, even if two of them
+ *		are the same input column.  All output columns of a key position must
+ *		then come from one grouped column.
+ */
+static bool
+rowcollapse_set_preserves_rowcoverage(List *rowcoverage_key_positions,
+									  List *rowcollapse_key_positions,
+									  bool grouping_sets)
+{
+	List	   *used_row_positions = NIL;
+
+	foreach_node(KeyJoinKeyPosition, keypos, rowcoverage_key_positions)
+	{
+		bool		position_match = false;
+		int			pos = 0;
+
+		foreach_node(KeyJoinKeyPosition, rowpos, rowcollapse_key_positions)
+		{
+			if (list_member_int(used_row_positions, pos))
+			{
+				pos++;
+				continue;
+			}
+			if (!key_position_identity_equal(rowpos, keypos))
+			{
+				pos++;
+				continue;
+			}
+			if (grouping_sets)
+				position_match = list_difference_int(keypos->attnums,
+													 rowpos->attnums) == NIL;
+			else
+				position_match = list_intersection_int(keypos->attnums,
+													   rowpos->attnums) != NIL;
+			if (position_match)
+			{
+				used_row_positions = lappend_int(used_row_positions, pos);
+				break;
+			}
+			pos++;
+		}
+		if (!position_match)
+			return false;
+	}
+
+	return true;
+}
+
+/*
+ * grouping_sets_keep_notnull
+ *
+ *		A grouped output column retains input NOT NULL evidence only if
+ *		every expanded grouping set includes it.
+ */
+static bool
+grouping_sets_keep_notnull(KeyJoinRowCollapse *rowcollapse, int attno)
+{
+	Assert(rowcollapse->grouping_sets);
+
+	foreach_ptr(List, positions, rowcollapse->position_sets)
+	{
+		bool		found = false;
+
+		foreach_node(KeyJoinKeyPosition, pos, positions)
+		{
+			if (list_member_int(pos->attnums, attno))
+			{
+				found = true;
+				break;
+			}
+		}
+		if (!found)
+			return false;
+	}
+	return true;
+}
+
+/*
+ * rowcollapse_preserves_rowcoverage
+ *
+ *		Return true if a GROUP BY or DISTINCT row-collapse stage preserves one
+ *		existing row-coverage fact.
+ *
+ *		Simple GROUP BY and DISTINCT have one alternative key.  GROUPING SETS,
+ *		ROLLUP, and CUBE have multiple alternatives, and row coverage survives
+ *		if any one resulting grouping set contains the full key.
+ */
+static bool
+rowcollapse_preserves_rowcoverage(List *rowcoverage_key_positions,
+								  KeyJoinRowCollapse *rowcollapse)
+{
+	foreach_ptr(List, rowcollapse_key_positions, rowcollapse->position_sets)
+	{
+		if (rowcollapse_set_preserves_rowcoverage(rowcoverage_key_positions,
+												  rowcollapse_key_positions,
+												  rowcollapse->grouping_sets))
+			return true;
+	}
+
+	return false;
 }
 
 static int
@@ -2375,11 +2516,101 @@ find_join_expr_in_jointree(Node *jtnode, Index rtindex)
 }
 
 /*
+ * add_query_rowcollapse_unique_fact
+ *
+ *		Derive uniqueness from one ordinary GROUP BY or DISTINCT clause.
+ */
+static void
+add_query_rowcollapse_unique_fact(KeyJoinSurfaceFacts *result, Query *query,
+								   List *clauses)
+{
+	List	   *attnums = NIL;
+	List	   *keypositions = NIL;
+	bool		usable = true;
+
+	foreach_node(SortGroupClause, sgc, clauses)
+	{
+		TargetEntry *tle = get_sortgroupref_tle(sgc->tleSortGroupRef,
+												query->targetList);
+
+		Assert(tle != NULL);
+		Assert(OidIsValid(sgc->eqop));
+		if (tle->resjunk)
+		{
+			usable = false;
+			break;
+		}
+		if (direct_var_from_node((Node *) tle->expr) == NULL)
+		{
+			usable = false;
+			break;
+		}
+		if (!list_member_int(attnums, tle->resno))
+		{
+			Node	   *expr = (Node *) tle->expr;
+			List	   *aliases = NIL;
+			Oid			eqtype;
+			int32		eqtypmod;
+
+			if (!key_join_equality_operator_is_usable(sgc->eqop,
+													  InvalidOid,
+													  &eqtype))
+			{
+				usable = false;
+				break;
+			}
+			if (!key_join_equality_identity_is_usable(exprType(expr),
+													  exprTypmod(expr),
+													  eqtype,
+													  &eqtypmod))
+			{
+				usable = false;
+				break;
+			}
+			/*
+			 * Other output aliases of this grouped value share its
+			 * uniqueness, unless they are grouped separately under a
+			 * potentially different equality identity.
+			 */
+			foreach_node(TargetEntry, other, query->targetList)
+			{
+				if (other == tle ||
+					(query->groupingSets == NIL && !other->resjunk &&
+					 equal(other->expr, expr) &&
+					 get_sortgroupref_clause_noerr(other->ressortgroupref,
+													   clauses) == NULL))
+					aliases = lappend_int(aliases, other->resno);
+			}
+			attnums = lappend_int(attnums, tle->resno);
+			keypositions =
+				lappend(keypositions,
+						make_key_position(aliases,
+										  exprType(expr),
+										  exprTypmod(expr),
+										  exprCollation(expr),
+										  eqtype, eqtypmod,
+										  sgc->eqop));
+		}
+	}
+
+	if (usable)
+	{
+		KeyJoinFact *fact = add_fact(result, KJF_UNIQUE);
+
+		Assert(attnums != NIL);
+		fact->keyPositions = keypositions;
+		fact->relid = InvalidOid;
+		fact->baseAttnums = list_copy(attnums);
+	}
+}
+
+/*
  * project_key_join_query_facts
  *
  *		Compute surface facts exposed by a query targetlist.
  *
- *		Query shape determines which base facts survive projection.
+ *		Query shape determines which base facts survive projection and
+ *		whether GROUP BY or DISTINCT introduces query-level uniqueness.
  */
 static KeyJoinSurfaceFacts *
 project_key_join_query_facts(KeyJoinFactContext *context, Query *query,
@@ -2394,7 +2625,7 @@ project_key_join_query_facts(KeyJoinFactContext *context, Query *query,
 	Index		top_rtindex = 0;
 	RangeTblEntry *toprte = NULL;
 	bool		block_rowcoverage;
-	KeyJoinInactiveReason rowcoverage_inact_reason = KJI_ROW_REMOVING_CLAUSE;
+	List	   *rowcoverage_key_position_sets = NIL;
 
 	Assert(context != NULL);
 	Assert(query != NULL);
@@ -2452,26 +2683,69 @@ project_key_join_query_facts(KeyJoinFactContext *context, Query *query,
 	 * HAVING/LIMIT/OFFSET/FOR UPDATE can remove rows post-base, so they block
 	 * row coverage but not other facts.  FOR UPDATE pushed down from an outer
 	 * query is in rowMarks only.  It locks the rows of the join result.
-	 * GROUP BY and DISTINCT collapse rows, which can likewise remove
-	 * referenced key rows.  GROUP BY is blamed first when both are present.
 	 */
-	if (query->havingQual != NULL ||
+	block_rowcoverage = query->havingQual != NULL ||
 		query->limitOffset != NULL ||
 		query->limitCount != NULL ||
-		query->hasForUpdate)
-		block_rowcoverage = true;
-	else if (query->groupClause != NIL || query->groupingSets != NIL)
+		query->hasForUpdate;
+
+	/*
+	 * GROUP BY and DISTINCT can remove rows.  A row-coverage key survives
+	 * only when every row-collapsing stage groups/distincts by that key under
+	 * exactly the same equality identity used by the key proof.  If both
+	 * stages are present, either one could otherwise discard a needed key.
+	 */
+	if (query->groupClause != NIL)
 	{
-		block_rowcoverage = true;
-		rowcoverage_inact_reason = KJI_GROUP_BY;
+		KeyJoinRowCollapse *rc = palloc(sizeof(KeyJoinRowCollapse));
+
+		rc->reason = KJI_GROUP_BY;
+		rc->grouping_sets = query->groupingSets != NIL;
+		if (query->groupingSets != NIL)
+		{
+			List	   *expanded_sets;
+
+			/*
+			 * Use the same expansion limit as aggregate parse checking.
+			 * Parse analysis rejects queries that exceed it.
+			 */
+			expanded_sets = expand_grouping_sets(query->groupingSets,
+												 query->groupDistinct, 4096);
+			Assert(expanded_sets != NIL);
+
+			rc->position_sets = NIL;
+			foreach_ptr(List, sortgrouprefs, expanded_sets)
+			{
+				List	   *clauses = NIL;
+
+				foreach_int(sortgroupref, sortgrouprefs)
+					clauses = lappend(clauses,
+									  get_sortgroupref_clause(sortgroupref,
+															  query->groupClause));
+				rc->position_sets =
+					lappend(rc->position_sets,
+							make_rowcollapse_key_positions(query, clauses));
+			}
+		}
+		else
+			rc->position_sets =
+				list_make1(make_rowcollapse_key_positions(query,
+														  query->groupClause));
+		rowcoverage_key_position_sets =
+			lappend(rowcoverage_key_position_sets, rc);
 	}
-	else if (query->distinctClause != NIL)
+	if (query->distinctClause != NIL)
 	{
-		block_rowcoverage = true;
-		rowcoverage_inact_reason = KJI_DISTINCT;
+		KeyJoinRowCollapse *rc = palloc(sizeof(KeyJoinRowCollapse));
+
+		rc->reason = KJI_DISTINCT;
+		rc->grouping_sets = false;
+		rc->position_sets =
+			list_make1(make_rowcollapse_key_positions(query,
+													  query->distinctClause));
+		rowcoverage_key_position_sets =
+			lappend(rowcoverage_key_position_sets, rc);
 	}
-	else
-		block_rowcoverage = false;
 
 	Assert(query->jointree != NULL);
 	if (list_length(query->jointree->fromlist) == 1)
@@ -2508,16 +2782,34 @@ project_key_join_query_facts(KeyJoinFactContext *context, Query *query,
 		}
 
 		project_key_join_facts_from_rte(result, toprte, attrmap,
-										query->groupingSets == NIL,
+										true,
 										KJI_GROUP_BY,
 										query->groupingSets == NIL,
 										KJI_GROUP_BY,
 										!block_rowcoverage,
 										query->jointree->quals != NULL,
-										NIL,
-										rowcoverage_inact_reason);
+										rowcoverage_key_position_sets, NIL,
+										KJI_ROW_REMOVING_CLAUSE);
 		pfree(attrmap);
 	}
+
+	/*
+	 * GROUP BY / DISTINCT also proves uniqueness of the grouped/distinct
+	 * output columns.  This mirrors the planner's query_is_distinct_for()
+	 * (analyzejoins.c); we re-derive it here rather than call that because this
+	 * runs at parse time and, unlike a bool distinctness check, must also emit
+	 * the catalog dependencies the proof relied on (for revalidation) and the
+	 * per-column key identity used for cross-side matching.  These query-level
+	 * facts have no base-relation relid, but still depend on the equality
+	 * operators and functions used below.  GROUPING SETS, ROLLUP, and CUBE do
+	 * not prove uniqueness.  When both ordinary GROUP BY and DISTINCT are
+	 * present, each can provide a separate uniqueness proof; a redundant
+	 * DISTINCT must not hide a usable GROUP BY proof.
+	 */
+	if (query->groupClause != NIL && query->groupingSets == NIL)
+		add_query_rowcollapse_unique_fact(result, query, query->groupClause);
+	if (query->distinctClause != NIL)
+		add_query_rowcollapse_unique_fact(result, query, query->distinctClause);
 
 	pfree(srcvarno);
 	pfree(srcattno);
@@ -2545,12 +2837,14 @@ project_key_join_facts_from_rte(KeyJoinSurfaceFacts *dst, RangeTblEntry *src,
 								KeyJoinInactiveReason unique_inact_reason,
 								bool preserve_rowcoverage,
 								bool filter_present,
+								List *rowcoverage_key_position_sets,
 								List *extra_unique_deps,
 								KeyJoinInactiveReason inact_reason)
 {
 	bool		tablesample;
 	int			natts;
 	bool		identity;
+	KeyJoinRowCollapse *grouping_sets = NULL;
 
 	Assert(src != NULL);
 	Assert(src->keyJoinFacts != NULL);
@@ -2559,6 +2853,14 @@ project_key_join_facts_from_rte(KeyJoinSurfaceFacts *dst, RangeTblEntry *src,
 	Assert(attrmap != NULL);
 	natts = list_length(src->eref->colnames);
 	identity = attrmap_is_identity(attrmap, natts);
+	foreach_ptr(KeyJoinRowCollapse, rc, rowcoverage_key_position_sets)
+	{
+		if (rc->grouping_sets)
+		{
+			Assert(grouping_sets == NULL);
+			grouping_sets = rc;
+		}
+	}
 
 	foreach_node(KeyJoinFact, old, src->keyJoinFacts->facts)
 	{
@@ -2579,10 +2881,26 @@ project_key_join_facts_from_rte(KeyJoinSurfaceFacts *dst, RangeTblEntry *src,
 				{
 					Assert(notnull_inact_reason != KJI_NONE);
 					add_inactive_projected(dst, old, identity, attrmap,
-										   notnull_inact_reason);
+											   notnull_inact_reason);
 					continue;
 				}
 				Assert(old->attnum > 0 && old->attnum <= natts);
+				if (grouping_sets != NULL)
+				{
+					foreach_int(attno, attrmap[old->attnum])
+					{
+						new = flat_copy_fact(old, old->keyPositions);
+						new->attnum = attno;
+						if (!grouping_sets_keep_notnull(grouping_sets, attno))
+						{
+							if (!key_join_keep_inactive)
+								continue;
+							new->inactiveReason = notnull_inact_reason;
+						}
+						dst->facts = lappend(dst->facts, new);
+					}
+					continue;
+				}
 				if (identity)
 				{
 					dst->facts = lappend(dst->facts, old);
@@ -2626,44 +2944,73 @@ project_key_join_facts_from_rte(KeyJoinSurfaceFacts *dst, RangeTblEntry *src,
 				continue;
 
 			case KJF_ROW_COVERAGE:
-				if (!preserve_rowcoverage)
 				{
-					add_inactive_projected(dst, old, identity, attrmap,
-										   inact_reason);
-					continue;
-				}
-				if (tablesample)
-				{
-					add_inactive_projected(dst, old, identity, attrmap,
-										   KJI_ROW_REMOVING_CLAUSE);
-					continue;
-				}
-				Assert(list_length(old->baseAttnums) ==
-					   list_length(old->keyPositions));
-				newpositions = project_key_positions(old->keyPositions,
-													 attrmap, identity);
-				if (newpositions == NIL)
-					continue;
+					bool		rowcollapse_sets_cover = true;
+					KeyJoinInactiveReason rowcollapse_reason = KJI_NONE;
 
-				/*
-				 * Row coverage must account for every filter: a filtered
-				 * referenced input may have dropped rows the join still
-				 * needs, so any filter on this surface ends coverage here.
-				 */
-				if (filter_present)
-				{
-					add_inactive_projected(dst, old, identity, attrmap,
-										   KJI_REFERENCED_FILTER);
+					if (!preserve_rowcoverage)
+					{
+						add_inactive_projected(dst, old, identity, attrmap,
+											   inact_reason);
+						continue;
+					}
+					if (tablesample)
+					{
+						add_inactive_projected(dst, old, identity, attrmap,
+											   KJI_ROW_REMOVING_CLAUSE);
+						continue;
+					}
+					Assert(list_length(old->baseAttnums) ==
+						   list_length(old->keyPositions));
+					newpositions = project_key_positions(old->keyPositions,
+														 attrmap, identity);
+					if (newpositions == NIL)
+						continue;
+
+					/*
+					 * Every row-collapsing stage must group/distinct on this
+					 * row-coverage key under the same equality identity.
+					 * Null-containing referenced rows are outside the
+					 * referenced multiset.
+					 */
+					foreach_ptr(KeyJoinRowCollapse, rc,
+								rowcoverage_key_position_sets)
+					{
+						if (!rowcollapse_preserves_rowcoverage(newpositions,
+															   rc))
+						{
+							rowcollapse_sets_cover = false;
+							rowcollapse_reason = rc->reason;
+							break;
+						}
+					}
+					if (!rowcollapse_sets_cover)
+					{
+						add_inactive_projected(dst, old, identity, attrmap,
+											   rowcollapse_reason);
+						continue;
+					}
+
+					/*
+					 * Row coverage must account for every filter: a filtered
+					 * referenced input may have dropped rows the join still
+					 * needs, so any filter on this surface ends coverage here.
+					 */
+					if (filter_present)
+					{
+						add_inactive_projected(dst, old, identity, attrmap,
+											   KJI_REFERENCED_FILTER);
+						continue;
+					}
+					if (identity)
+					{
+						dst->facts = lappend(dst->facts, old);
+						continue;
+					}
+					new = flat_copy_fact(old, newpositions);
+					dst->facts = lappend(dst->facts, new);
 					continue;
 				}
-				if (identity)
-				{
-					dst->facts = lappend(dst->facts, old);
-					continue;
-				}
-				new = flat_copy_fact(old, newpositions);
-				dst->facts = lappend(dst->facts, new);
-				continue;
 
 			default:
 				Assert(old->kind == KJF_FOREIGN_KEY);
@@ -2736,6 +3083,78 @@ attrmap_is_identity(List **attrmap, int natts)
 			return false;
 	}
 	return true;
+}
+
+/*
+ * make_rowcollapse_key_positions
+ *
+ *		Build key-position evidence that a list of SortGroupClauses groups by.
+ *
+ *		The list is a whole GROUP BY or DISTINCT clause, or one grouping set.
+ *		Grouped columns that cannot be part of a key are skipped.
+ */
+static List *
+make_rowcollapse_key_positions(Query *query, List *clauses)
+{
+	List	   *result = NIL;
+	List	   *attnums = NIL;
+
+	foreach_node(SortGroupClause, sgc, clauses)
+	{
+		TargetEntry *tle = get_sortgroupref_tle(sgc->tleSortGroupRef,
+												query->targetList);
+		Node	   *expr;
+
+		Assert(tle != NULL);
+		Assert(OidIsValid(sgc->eqop));
+		if (tle->resjunk)
+			continue;
+		if (direct_var_from_node((Node *) tle->expr) == NULL)
+			continue;
+		if (list_member_int(attnums, tle->resno))
+			continue;
+
+		expr = (Node *) tle->expr;
+		{
+			List	   *outattnums = NIL;
+			Oid			eqtype;
+			int32		eqtypmod;
+
+			if (!key_join_equality_operator_is_usable(sgc->eqop,
+													  InvalidOid,
+													  &eqtype))
+				continue;
+			if (!key_join_equality_identity_is_usable(exprType(expr),
+													  exprTypmod(expr),
+													  eqtype,
+													  &eqtypmod))
+				continue;
+
+			/*
+			 * Include other output columns with the same expression, except
+			 * those that are grouped separately.
+			 */
+			foreach_node(TargetEntry, other, query->targetList)
+			{
+				if (other == tle ||
+					(!other->resjunk && equal(other->expr, expr) &&
+					 get_sortgroupref_clause_noerr(other->ressortgroupref,
+												   query->groupClause) == NULL))
+					outattnums = lappend_int(outattnums, other->resno);
+			}
+
+			attnums = lappend_int(attnums, tle->resno);
+			result =
+				lappend(result,
+						make_key_position(outattnums,
+										  exprType(expr),
+										  exprTypmod(expr),
+										  exprCollation(expr),
+										  eqtype, eqtypmod,
+										  sgc->eqop));
+		}
+	}
+	return result;
 }
 
 /*
@@ -3034,7 +3453,7 @@ compute_join_output_facts(JoinExpr *j,
 									KJI_NULL_EXTENDING_JOIN,
 									true, KJI_NONE, true,
 									false,
-									NIL,
+									NIL, NIL,
 									KJI_NONE);
 	project_key_join_facts_from_rte(result, referenced_rte, referenced_map,
 									preserve_referenced_notnull,
@@ -3043,6 +3462,7 @@ compute_join_output_facts(JoinExpr *j,
 									KJI_JOIN_FANOUT,
 									referenced_preserved,
 									false,
+									NIL,
 									referencing_unique_deps,
 									KJI_JOIN_NOT_PRESERVED);
 
