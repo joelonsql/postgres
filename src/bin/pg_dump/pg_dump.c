@@ -9594,6 +9594,7 @@ getTableAttrs(Archive *fout, TableInfo *tblinfo, int numTables)
 			attrdefs[j].adtable = tbinfo;
 			attrdefs[j].adnum = adnum;
 			attrdefs[j].adef_expr = pg_strdup(adsrc);
+			attrdefs[j].postponed_def = false;
 
 			attrdefs[j].dobj.name = pg_strdup(tbinfo->dobj.name);
 			attrdefs[j].dobj.namespace = tbinfo->dobj.namespace;
@@ -18142,7 +18143,8 @@ dumpAttrDef(Archive *fout, const AttrDefInfo *adinfo)
 								  .namespace = tbinfo->dobj.namespace->dobj.name,
 								  .owner = tbinfo->rolname,
 								  .description = "DEFAULT",
-								  .section = SECTION_PRE_DATA,
+								  .section = adinfo->postponed_def ?
+								  SECTION_POST_DATA : SECTION_PRE_DATA,
 								  .createStmt = q->data,
 								  .dropStmt = delq->data));
 

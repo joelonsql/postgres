@@ -1052,7 +1052,8 @@ repairMatViewBoundaryMultiLoop(DumpableObject *boundaryobj,
  * that by splitting it into two DumpableObjects.  As a stopgap, we try to fix
  * it by dropping the constraint that the function be dumped in the pre-data
  * section.  This is sufficient to handle cases where a function depends on
- * some unique index, as can happen if it has a GROUP BY for example.
+ * some unique index, as can happen if it has a GROUP BY for example.  A
+ * default depending on that function must also be emitted in post-data.
  */
 static void
 repairFunctionBoundaryMultiLoop(DumpableObject *boundaryobj,
@@ -1066,6 +1067,21 @@ repairFunctionBoundaryMultiLoop(DumpableObject *boundaryobj,
 		FuncInfo   *nextinfo = (FuncInfo *) nextobj;
 
 		nextinfo->postponed_def = true;
+	}
+	else if (nextobj->objType == DO_ATTRDEF)
+	{
+		AttrDefInfo *nextinfo = (AttrDefInfo *) nextobj;
+
+		/* Generated expressions cannot be dumped as ALTER TABLE commands. */
+		if (!nextinfo->adtable->attgenerated[nextinfo->adnum - 1])
+		{
+			/* Split an inlined default off its table, if necessary. */
+			removeObjectDependency(&nextinfo->adtable->dobj, nextobj->dumpId);
+			nextinfo->separate = true;
+			nextinfo->postponed_def = true;
+			addObjectDependency(nextobj, nextinfo->adtable->dobj.dumpId);
+			addObjectDependency(nextobj, postDataBoundId);
+		}
 	}
 }
 
