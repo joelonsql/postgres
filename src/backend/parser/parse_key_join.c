@@ -2018,6 +2018,7 @@ compute_key_join_relation_facts(RangeTblEntry *rte, Relation rel)
 	List	   *fkeylist;
 	LOCKMODE	lockmode = AccessShareLock;
 	bool		locked_inheritance_shape = false;
+	Bitmapset  *fkcols = NULL;
 
 	Assert(rte->rtekind == RTE_RELATION);
 
@@ -2070,6 +2071,15 @@ compute_key_join_relation_facts(RangeTblEntry *rte, Relation rel)
 	tupdesc = RelationGetDescr(rel);
 
 	/*
+	 * Only FK columns need not-null facts (condition 3).
+	 */
+	foreach_node(ForeignKeyCacheInfo, fk, RelationGetFKeyList(rel))
+	{
+		for (int i = 0; i < fk->nkeys; i++)
+			fkcols = bms_add_member(fkcols, fk->conkey[i]);
+	}
+
+	/*
 	 * Every catalog object a fact below relies on is locked for the
 	 * transaction before the fact is added.
 	 */
@@ -2082,14 +2092,12 @@ compute_key_join_relation_facts(RangeTblEntry *rte, Relation rel)
 		Form_pg_constraint con;
 		Oid			conoid;
 
-		if (att->attisdropped || !att->attnotnull)
+		if (att->attisdropped || !att->attnotnull ||
+			!bms_is_member(attno, fkcols))
 			continue;
-		contup = findNotNullConstraintAttnum(rte->relid, attno);
-		if (!HeapTupleIsValid(contup))
+		conoid = RelationGetNotNullConstraintOid(rel, attno);
+		if (!OidIsValid(conoid))
 			continue;
-		con = (Form_pg_constraint) GETSTRUCT(contup);
-		conoid = con->oid;
-		heap_freetuple(contup);
 
 		contup = lock_and_fetch_key_join_constraint(conoid);
 		con = (Form_pg_constraint) GETSTRUCT(contup);
@@ -2157,7 +2165,9 @@ compute_key_join_relation_facts(RangeTblEntry *rte, Relation rel)
 			continue;
 		}
 
-		constraint = get_index_constraint(indexoid);
+		constraint = RelationGetUniqueIndexConstraintOid(rel,
+														 indexoid);
+		Assert(constraint == get_index_constraint(indexoid));
 		if (OidIsValid(constraint))
 		{
 			HeapTuple	contup;
