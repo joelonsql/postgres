@@ -549,5 +549,11 @@ ECPG: block limit_clause LIMIT select_limit_value ',' select_offset_value
 	{
 		mmerror(PARSE_ERROR, ET_WARNING, "no longer supported LIMIT #,# syntax passed to server");
 	}
+ECPG: block join_qual FOR KEY qualified_name '(' name_list ')' '<' '-' qualified_name '(' name_list ')'
+	{
+		/* The scanner returns <- as two tokens, but SQL needs them adjacent. */
+		@$ = cat_str(11, @1, @2, @3, @4, @5, @6,
+					make2_str(@7, @8), @9, @10, @11, @12);
+	}
 ECPG: rule SignedIconst Iconst
 	| civar
