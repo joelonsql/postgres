@@ -2677,7 +2677,8 @@ compute_key_join_relation_facts(KeyJoinFactContext *context,
 	{
 		LockDatabaseObject(RelationRelationId, rte->relid,
 						   KEYJOIN_INHERIT_SHAPE_OBJSUBID, AccessShareLock);
-		if (has_subclass(rte->relid))
+		/* relhassubclass may remain set after the last child is dropped. */
+		if (find_inheritance_children(rte->relid, NoLock) != NIL)
 		{
 			UnlockDatabaseObject(RelationRelationId, rte->relid,
 								 KEYJOIN_INHERIT_SHAPE_OBJSUBID,

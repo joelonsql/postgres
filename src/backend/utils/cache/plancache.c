@@ -707,7 +707,7 @@ key_join_childless_walker(Node *node, bool *changed)
 				continue;
 			LockDatabaseObject(RelationRelationId, dep->objectId,
 							   KEYJOIN_INHERIT_SHAPE_OBJSUBID, AccessShareLock);
-			if (has_subclass(dep->objectId))
+			if (find_inheritance_children(dep->objectId, NoLock) != NIL)
 				*changed = true;
 		}
 	}
