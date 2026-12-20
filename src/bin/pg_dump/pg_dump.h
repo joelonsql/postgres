@@ -404,6 +404,7 @@ typedef struct _attrDefInfo
 	int			adnum;
 	char	   *adef_expr;		/* decompiled DEFAULT expression */
 	bool		separate;		/* true if must dump as separate item */
+	bool		postponed_def;	/* default must be postponed into post-data */
 } AttrDefInfo;
 
 typedef struct _tableDataInfo
