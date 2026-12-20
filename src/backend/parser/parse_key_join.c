@@ -1722,9 +1722,10 @@ filter_conjunct_matches_key_positions(Node *conjunct, List *keyPositions)
 	 * Remapping changes only Param ids; the original filter operator and
 	 * value expression must remain compatible with the destination key.
 	 */
-	Assert(param->paramtype == keypos->eqTypeOid);
-	Assert(param->paramtypmod == keypos->eqTypmod);
-	Assert(param->paramcollid == keypos->collationOid);
+	if (param->paramtype != keypos->eqTypeOid ||
+		param->paramtypmod != keypos->eqTypmod ||
+		param->paramcollid != keypos->collationOid)
+		return false;
 	if (!filter_operator_matches_key_position(op, keypos, false))
 		return false;
 
