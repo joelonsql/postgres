@@ -6917,6 +6917,8 @@ complete_for_key_join(const char *text, int start,
 		PQExpBufferData query;
 		PGresult   *result;
 		char	   *e;
+		bool		in_transaction;
+		bool		have_savepoint = false;
 
 		initPQExpBuffer(&query);
 		appendPQExpBufferStr(&query,
@@ -6979,7 +6981,42 @@ complete_for_key_join(const char *text, int start,
 							 " AND c.conenforced AND c.convalidated"
 							 " AND NOT c.condeferrable AND c.conparentid = 0 "
 							 "ORDER BY clause");
-		result = exec_query(query.data);
+		/*
+		 * to_regclass() can fail when a name contains an inaccessible schema.
+		 * Protect an open transaction from such completion errors.
+		 */
+		in_transaction = PQtransactionStatus(pset.db) == PQTRANS_INTRANS;
+		if (in_transaction)
+		{
+			PGresult   *savepoint;
+
+			savepoint = PQexec(pset.db,
+							   "SAVEPOINT psql_key_join_completion");
+			if (savepoint != NULL)
+			{
+				have_savepoint = PQresultStatus(savepoint) == PGRES_COMMAND_OK;
+				PQclear(savepoint);
+			}
+		}
+
+		result = (!in_transaction || have_savepoint) ?
+			exec_query(query.data) : NULL;
+		if (have_savepoint)
+		{
+			PGresult   *cleanup;
+
+			if (result == NULL)
+			{
+				cleanup = PQexec(pset.db,
+								 "ROLLBACK TO SAVEPOINT psql_key_join_completion");
+				if (cleanup != NULL)
+					PQclear(cleanup);
+			}
+			cleanup = PQexec(pset.db,
+							 "RELEASE SAVEPOINT psql_key_join_completion");
+			if (cleanup != NULL)
+				PQclear(cleanup);
+		}
 		termPQExpBuffer(&query);
 		if (result != NULL)
 		{
