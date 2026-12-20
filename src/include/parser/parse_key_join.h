@@ -21,6 +21,7 @@ extern void transformAndValidateKeyJoin(ParseState *pstate, JoinExpr *j,
 										List *l_namespace,
 										List *r_namespace);
 extern bool storedNodeContainsKeyJoin(Node *node);
+extern void rejectKeyJoinsForEPQ(Query *query, bool locked_from_parent);
 extern void copyKeyJoinProofDependencies(Node *dst, Node *src);
 extern void revalidateStoredKeyJoinProofsInNode(Node *node);
 extern bool keyJoinExecutableFormUnchanged(Node *stored, Node *revalidated);

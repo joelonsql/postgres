@@ -420,6 +420,12 @@ FROM <replaceable>table_reference</replaceable> <optional>, <replaceable>table_r
        </para>
 
        <para>
+        <literal>FOR KEY</literal> cannot be combined with row locking.  This
+        restriction also applies when an outer query locks a view containing a
+        <literal>FOR KEY</literal> join.
+       </para>
+
+       <para>
         For example, if <structfield>orders.customer_id</structfield> is a
         non-null foreign key referencing <structfield>customers.id</structfield>,
         the following join asks for each order to be enriched with its

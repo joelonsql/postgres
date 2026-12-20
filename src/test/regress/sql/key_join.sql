@@ -394,14 +394,13 @@ CREATE OR REPLACE VIEW customer_keys AS SELECT id FROM customers;
 CREATE OR REPLACE VIEW customer_keys AS SELECT id FROM customers WHERE id > 1;
 ROLLBACK;
 
--- A row lock on the join result is pushed into the subquery as well.  It must
--- not make the recheck fail.
+-- A row lock can recheck the join with a different tuple version, so even a
+-- stored key join with a row lock must be rejected.
 BEGIN;
 CREATE VIEW customer_keys AS SELECT id FROM customers;
 CREATE VIEW locked_orders AS
 SELECT o.id FROM orders o JOIN (SELECT id FROM customer_keys) c
   FOR KEY o (customer_id) -> c (id) FOR UPDATE;
-CREATE OR REPLACE VIEW customer_keys AS SELECT id FROM customers;
 ROLLBACK;
 
 -- Replacing the view's rule rechecks the same proofs as replacing the view.

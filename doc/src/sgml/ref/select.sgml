@@ -776,6 +776,14 @@ TABLE [ ONLY ] <replaceable class="parameter">table_name</replaceable> [ * ]
        </para>
 
        <para>
+        A <literal>FOR KEY</literal> join cannot be used in a query with row
+        locking, including a locking clause in a subquery or on a view
+        containing the join.  Row locking can recheck a tuple after a
+        concurrent update, using a version different from the one against
+        which the key relationship was proven.
+       </para>
+
+       <para>
         Storing a <literal>FOR KEY</literal> join, for example in a view or in
         the body of an SQL function, requires the
         <literal>REFERENCES</literal> privilege on every table and view that

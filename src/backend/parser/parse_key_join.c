@@ -360,6 +360,7 @@ static List **build_join_attrmap(RangeTblEntry *joinrte, bool leftside,
 								 int nattrs);
 static bool join_null_extends_side(JoinType jointype, bool leftside);
 static bool stored_node_contains_key_join_walker(Node *node, void *context);
+static bool key_join_epq_hazard_walker(Node *node, void *context);
 static bool collect_key_join_nodes_walker(Node *node, List **nodes);
 static void extract_key_join_qual_arg(Node *qual, List **referenced_args,
 									  List **referencing_args,
@@ -5026,6 +5027,59 @@ stored_node_contains_key_join_walker(Node *node, void *context)
 
 	return expression_tree_walker(node, stored_node_contains_key_join_walker,
 								  context);
+}
+
+/*
+ * rejectKeyJoinsForEPQ
+ *
+ *		A key-join proof is derived for one snapshot of both input surfaces.
+ *		EvalPlanQual can recheck just a locked tuple after a concurrent update,
+ *		using a different tuple version from the one used for the proof's other
+ *		input.  Until key joins have an EPQ-aware proof, reject an executable
+ *		query tree that combines them with row locking.
+ *
+ *		Parse analysis calls this for direct row locks, including locks pushed
+ *		into subqueries and stored definitions.  Rewrite calls it again after
+ *		expanding views, so an outer lock on a stored key join is also caught.
+ *		A hazard in any nested query rejects all key joins in the statement;
+ *		EPQ can re-evaluate a sibling subquery as part of the same plan.
+ */
+void
+rejectKeyJoinsForEPQ(Query *query, bool locked_from_parent)
+{
+	if (!storedNodeContainsKeyJoin((Node *) query) ||
+		(!locked_from_parent &&
+		 !key_join_epq_hazard_walker((Node *) query, NULL)))
+		return;
+
+	ereport(ERROR,
+			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			 errmsg("FOR KEY join cannot be used with row locking"),
+			 errdetail("Row locking can recheck a join with a different tuple version.")));
+}
+
+/*
+ * key_join_epq_hazard_walker
+ *
+ *		Find row locking clauses in any query level of the statement.
+ */
+static bool
+key_join_epq_hazard_walker(Node *node, void *context)
+{
+	if (node == NULL)
+		return false;
+
+	if (IsA(node, Query))
+	{
+		Query	   *query = castNode(Query, node);
+
+		if (query->rowMarks != NIL || query->hasForUpdate)
+			return true;
+
+		return query_tree_walker(query, key_join_epq_hazard_walker, context, 0);
+	}
+
+	return expression_tree_walker(node, key_join_epq_hazard_walker, context);
 }
 
 /*
