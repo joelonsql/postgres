@@ -25,7 +25,7 @@ CREATE OR REPLACE FUNCTION kjv17_5_val() RETURNS int VOLATILE LANGUAGE SQL
 -- The earlier proof is invalid now, even if a cached plan still exists.
 \set VERBOSITY terse
 EXECUTE kjv17_5_query;
-ERROR:  key join from a to b cannot be proven
+ERROR:  key join from a to b cannot be proven at character 185
 \set VERBOSITY default
 SELECT a.pid, b.id
 FROM (SELECT * FROM kjv17_5_line WHERE pid = kjv17_5_pick()) a
