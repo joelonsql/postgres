@@ -3158,6 +3158,82 @@ find_join_expr_in_jointree(Node *jtnode, Index rtindex)
 }
 
 /*
+ * add_query_rowcollapse_unique_fact
+ *
+ *		Derive uniqueness from one ordinary GROUP BY or DISTINCT clause.
+ */
+static void
+add_query_rowcollapse_unique_fact(KeyJoinSurfaceFacts *result, Query *query,
+								   List *clauses)
+{
+	List	   *attnums = NIL;
+	List	   *keypositions = NIL;
+	List	   *deps = NIL;
+	bool		usable = true;
+
+	foreach_node(SortGroupClause, sgc, clauses)
+	{
+		TargetEntry *tle = get_sortgroupref_tle(sgc->tleSortGroupRef,
+												query->targetList);
+
+		Assert(tle != NULL);
+		Assert(OidIsValid(sgc->eqop));
+		if (tle->resjunk)
+		{
+			usable = false;
+			break;
+		}
+		if (direct_var_from_node((Node *) tle->expr) == NULL)
+		{
+			usable = false;
+			break;
+		}
+		if (!list_member_int(attnums, tle->resno))
+		{
+			Node	   *expr = (Node *) tle->expr;
+			Oid			eqtype;
+			int32		eqtypmod;
+
+			if (!key_join_equality_operator_is_usable(sgc->eqop,
+													  InvalidOid,
+													  &eqtype, &deps))
+			{
+				usable = false;
+				break;
+			}
+			if (!key_join_equality_identity_is_usable(exprType(expr),
+													  exprTypmod(expr),
+													  eqtype,
+													  &eqtypmod))
+			{
+				usable = false;
+				break;
+			}
+			attnums = lappend_int(attnums, tle->resno);
+			keypositions =
+				lappend(keypositions,
+						make_key_position(list_make1_int(tle->resno),
+										  exprType(expr),
+										  exprTypmod(expr),
+										  exprCollation(expr),
+										  eqtype, eqtypmod,
+										  sgc->eqop));
+		}
+	}
+
+	if (usable)
+	{
+		KeyJoinFact *fact = add_fact(result, KJF_UNIQUE);
+
+		Assert(attnums != NIL);
+		fact->keyPositions = keypositions;
+		fact->relid = InvalidOid;
+		fact->baseAttnums = list_copy(attnums);
+		fact->dependencies = deps;
+	}
+}
+
+/*
  * project_key_join_query_facts
  *
  *		Compute surface facts exposed by a query targetlist.
@@ -3357,80 +3433,14 @@ project_key_join_query_facts(KeyJoinFactContext *context, Query *query,
 	 * per-column key identity used for cross-side matching.  These query-level
 	 * facts have no base-relation relid, but still depend on the equality
 	 * operators and functions used below.  GROUPING SETS, ROLLUP, and CUBE do
-	 * not prove uniqueness; if SELECT DISTINCT is also present, derive
-	 * uniqueness from that final row collapse.
+	 * not prove uniqueness.  When both ordinary GROUP BY and DISTINCT are
+	 * present, each can provide a separate uniqueness proof; a redundant
+	 * DISTINCT must not hide a usable GROUP BY proof.
 	 */
-	if (query->distinctClause != NIL ||
-		(query->groupClause != NIL && query->groupingSets == NIL))
-	{
-		List	   *clauses = query->distinctClause != NIL ?
-			query->distinctClause : query->groupClause;
-		List	   *attnums = NIL;
-		List	   *keypositions = NIL;
-		List	   *deps = NIL;
-		bool		usable = true;
-
-		foreach_node(SortGroupClause, sgc, clauses)
-		{
-			TargetEntry *tle = get_sortgroupref_tle(sgc->tleSortGroupRef,
-													query->targetList);
-
-			Assert(tle != NULL);
-			Assert(OidIsValid(sgc->eqop));
-			if (tle->resjunk)
-			{
-				usable = false;
-				break;
-			}
-			if (direct_var_from_node((Node *) tle->expr) == NULL)
-			{
-				usable = false;
-				break;
-			}
-			if (!list_member_int(attnums, tle->resno))
-			{
-				Node	   *expr = (Node *) tle->expr;
-				Oid			eqtype;
-				int32		eqtypmod;
-
-				if (!key_join_equality_operator_is_usable(sgc->eqop,
-														  InvalidOid,
-														  &eqtype, &deps))
-				{
-					usable = false;
-					break;
-				}
-				if (!key_join_equality_identity_is_usable(exprType(expr),
-														  exprTypmod(expr),
-														  eqtype,
-														  &eqtypmod))
-				{
-					usable = false;
-					break;
-				}
-				attnums = lappend_int(attnums, tle->resno);
-				keypositions =
-					lappend(keypositions,
-							make_key_position(list_make1_int(tle->resno),
-											  exprType(expr),
-											  exprTypmod(expr),
-											  exprCollation(expr),
-											  eqtype, eqtypmod,
-											  sgc->eqop));
-			}
-		}
-
-		if (usable)
-		{
-			KeyJoinFact *fact = add_fact(result, KJF_UNIQUE);
-
-			Assert(attnums != NIL);
-			fact->keyPositions = keypositions;
-			fact->relid = InvalidOid;
-			fact->baseAttnums = list_copy(attnums);
-			fact->dependencies = deps;
-		}
-	}
+	if (query->groupClause != NIL && query->groupingSets == NIL)
+		add_query_rowcollapse_unique_fact(result, query, query->groupClause);
+	if (query->distinctClause != NIL)
+		add_query_rowcollapse_unique_fact(result, query, query->distinctClause);
 
 	pfree(srcvarno);
 	pfree(srcattno);
