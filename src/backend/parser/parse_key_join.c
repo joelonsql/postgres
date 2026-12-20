@@ -1419,6 +1419,35 @@ rowcollapse_set_preserves_rowcoverage(List *rowcoverage_key_positions,
 }
 
 /*
+ * grouping_sets_keep_notnull
+ *
+ *		A grouped output column retains input NOT NULL evidence only if
+ *		every expanded grouping set includes it.
+ */
+static bool
+grouping_sets_keep_notnull(KeyJoinRowCollapse *rowcollapse, int attno)
+{
+	Assert(rowcollapse->grouping_sets);
+
+	foreach_ptr(List, positions, rowcollapse->position_sets)
+	{
+		bool		found = false;
+
+		foreach_node(KeyJoinKeyPosition, pos, positions)
+		{
+			if (list_member_int(pos->attnums, attno))
+			{
+				found = true;
+				break;
+			}
+		}
+		if (!found)
+			return false;
+	}
+	return true;
+}
+
+/*
  * rowcollapse_preserves_rowcoverage
  *
  *		Return true if a GROUP BY or DISTINCT row-collapse stage preserves one
@@ -3427,7 +3456,7 @@ project_key_join_query_facts(KeyJoinFactContext *context, Query *query,
 		}
 
 		project_key_join_facts_from_rte(result, toprte, attrmap,
-										query->groupingSets == NIL,
+										true,
 										KJI_GROUP_BY,
 										query->groupingSets == NIL,
 										KJI_GROUP_BY,
@@ -3491,6 +3520,7 @@ project_key_join_facts_from_rte(KeyJoinSurfaceFacts *dst, RangeTblEntry *src,
 	bool		tablesample;
 	int			natts;
 	bool		identity;
+	KeyJoinRowCollapse *grouping_sets = NULL;
 
 	Assert(src != NULL);
 	Assert(src->keyJoinFacts != NULL);
@@ -3499,6 +3529,14 @@ project_key_join_facts_from_rte(KeyJoinSurfaceFacts *dst, RangeTblEntry *src,
 	Assert(attrmap != NULL);
 	natts = list_length(src->eref->colnames);
 	identity = attrmap_is_identity(attrmap, natts);
+	foreach_ptr(KeyJoinRowCollapse, rc, rowcoverage_key_position_sets)
+	{
+		if (rc->grouping_sets)
+		{
+			Assert(grouping_sets == NULL);
+			grouping_sets = rc;
+		}
+	}
 
 	foreach_node(KeyJoinFact, old, src->keyJoinFacts->facts)
 	{
@@ -3519,10 +3557,26 @@ project_key_join_facts_from_rte(KeyJoinSurfaceFacts *dst, RangeTblEntry *src,
 				{
 					Assert(notnull_inact_reason != KJI_NONE);
 					add_inactive_projected(dst, old, identity, attrmap,
-										   notnull_inact_reason);
+											   notnull_inact_reason);
 					continue;
 				}
 				Assert(old->attnum > 0 && old->attnum <= natts);
+				if (grouping_sets != NULL)
+				{
+					foreach_int(attno, attrmap[old->attnum])
+					{
+						new = flat_copy_fact(old, old->keyPositions);
+						new->attnum = attno;
+						if (!grouping_sets_keep_notnull(grouping_sets, attno))
+						{
+							if (!key_join_keep_inactive)
+								continue;
+							new->inactiveReason = notnull_inact_reason;
+						}
+						dst->facts = lappend(dst->facts, new);
+					}
+					continue;
+				}
 				if (identity)
 				{
 					dst->facts = lappend(dst->facts, old);
