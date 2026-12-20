@@ -1,0 +1,40 @@
+Parsed test spec with 2 sessions
+
+starting permutation: updater_begin updater_move reader_direct updater_commit reader_check
+step updater_begin: BEGIN;
+step updater_move: UPDATE key_join_epq_view.f SET k = 2 WHERE id = 10;
+step reader_direct: 
+	SELECT f.id, f.k, p.k
+	FROM key_join_epq_view.f f JOIN key_join_epq_view.p p
+		FOR KEY f(k) -> p(k)
+	FOR UPDATE;
+
+ERROR:  FOR KEY join cannot be used with row locking
+step updater_commit: COMMIT;
+step reader_check: 
+	SELECT f.id, f.k, p.k
+	FROM key_join_epq_view.f f JOIN key_join_epq_view.p p ON f.k = p.k;
+
+id|k|k
+--+-+-
+10|2|2
+(1 row)
+
+
+starting permutation: updater_begin updater_move reader_view updater_commit reader_check
+step updater_begin: BEGIN;
+step updater_move: UPDATE key_join_epq_view.f SET k = 2 WHERE id = 10;
+step reader_view: 
+	SELECT id, k, parent_k FROM key_join_epq_view.v FOR UPDATE;
+
+ERROR:  FOR KEY join cannot be used with row locking
+step updater_commit: COMMIT;
+step reader_check: 
+	SELECT f.id, f.k, p.k
+	FROM key_join_epq_view.f f JOIN key_join_epq_view.p p ON f.k = p.k;
+
+id|k|k
+--+-+-
+10|2|2
+(1 row)
+

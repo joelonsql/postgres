@@ -122,6 +122,8 @@ test: plpgsql-toast
 test: cluster-conflict
 test: cluster-conflict-partition
 test: key-join-select-locks
+test: key-join-epq-rowlock
+test: key-join-epq-view-rowlock
 test: key-join-function-definition-race
 test: key-join-filter-function-locks
 test: key-join-plain-function-locks

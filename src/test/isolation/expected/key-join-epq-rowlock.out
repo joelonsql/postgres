@@ -1,0 +1,73 @@
+Parsed test spec with 2 sessions
+
+starting permutation: updater_begin updater_cascade reader_key_join updater_commit reader_check
+step updater_begin: BEGIN;
+step updater_cascade: UPDATE key_join_epq.p SET k = 2 WHERE k = 1;
+step reader_key_join: 
+	SELECT f.id, f.k, p.k
+	FROM key_join_epq.f f LEFT JOIN key_join_epq.p p
+		FOR KEY f(k) -> p(k)
+	FOR UPDATE OF f;
+
+ERROR:  FOR KEY join cannot be used with row locking
+step updater_commit: COMMIT;
+step reader_check: 
+	SELECT f.id, f.k, p.k
+	FROM key_join_epq.f f JOIN key_join_epq.p p ON f.k = p.k;
+
+id|k|k
+--+-+-
+10|2|2
+(1 row)
+
+
+starting permutation: updater_begin updater_cascade reader_inner updater_commit reader_check
+step updater_begin: BEGIN;
+step updater_cascade: UPDATE key_join_epq.p SET k = 2 WHERE k = 1;
+step reader_inner: 
+	SELECT f.id, f.k, p.k
+	FROM key_join_epq.f f JOIN key_join_epq.p p
+		FOR KEY f(k) -> p(k)
+	FOR UPDATE OF f;
+
+ERROR:  FOR KEY join cannot be used with row locking
+step updater_commit: COMMIT;
+step reader_check: 
+	SELECT f.id, f.k, p.k
+	FROM key_join_epq.f f JOIN key_join_epq.p p ON f.k = p.k;
+
+id|k|k
+--+-+-
+10|2|2
+(1 row)
+
+
+starting permutation: updater_begin updater_cascade reader_locked_subquery updater_commit reader_check
+step updater_begin: BEGIN;
+step updater_cascade: UPDATE key_join_epq.p SET k = 2 WHERE k = 1;
+step reader_locked_subquery: 
+	SELECT f.id, f.k, p.k
+	FROM (SELECT id, k FROM key_join_epq.f FOR UPDATE) f
+	LEFT JOIN key_join_epq.p p FOR KEY f(k) -> p(k);
+
+ERROR:  FOR KEY join cannot be used with row locking
+step updater_commit: COMMIT;
+step reader_check: 
+	SELECT f.id, f.k, p.k
+	FROM key_join_epq.f f JOIN key_join_epq.p p ON f.k = p.k;
+
+id|k|k
+--+-+-
+10|2|2
+(1 row)
+
+
+starting permutation: reader_create_locked_view
+step reader_create_locked_view: 
+	CREATE VIEW key_join_epq.locked_join AS
+		SELECT f.id, f.k, p.k AS parent_k
+		FROM key_join_epq.f f JOIN key_join_epq.p p
+			FOR KEY f(k) -> p(k)
+		FOR UPDATE OF f;
+
+ERROR:  FOR KEY join cannot be used with row locking
