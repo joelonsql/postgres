@@ -20187,6 +20187,17 @@ getDependencies(Archive *fout)
 						 "classid = 'pg_amop'::regclass AND objid = o.oid "
 						 "AND NOT (refclassid = 'pg_opfamily'::regclass AND amopfamily = refobjid)\n");
 
+	/*
+	 * Conversely, a stored FOR KEY proof can depend on an opfamily member.
+	 * Its pg_amop row is not a DumpableObject, so order the proof's container
+	 * after the family that dumps that member.
+	 */
+	appendPQExpBufferStr(query, "UNION ALL\n"
+						 "SELECT classid, objid, 'pg_opfamily'::regclass AS refclassid, amopfamily AS refobjid, deptype "
+						 "FROM pg_depend d, pg_amop o "
+						 "WHERE deptype = 'k' AND "
+						 "refclassid = 'pg_amop'::regclass AND refobjid = o.oid\n");
+
 	/* Likewise for pg_amproc entries */
 	appendPQExpBufferStr(query, "UNION ALL\n"
 						 "SELECT 'pg_opfamily'::regclass AS classid, amprocfamily AS objid, refclassid, refobjid, deptype "
@@ -20194,6 +20205,13 @@ getDependencies(Archive *fout)
 						 "WHERE deptype NOT IN ('p', 'e', 'i') AND "
 						 "classid = 'pg_amproc'::regclass AND objid = p.oid "
 						 "AND NOT (refclassid = 'pg_opfamily'::regclass AND amprocfamily = refobjid)\n");
+
+	/* The same translation is needed for hash support members. */
+	appendPQExpBufferStr(query, "UNION ALL\n"
+						 "SELECT classid, objid, 'pg_opfamily'::regclass AS refclassid, amprocfamily AS refobjid, deptype "
+						 "FROM pg_depend d, pg_amproc p "
+						 "WHERE deptype = 'k' AND "
+						 "refclassid = 'pg_amproc'::regclass AND refobjid = p.oid\n");
 
 	/*
 	 * Inherited foreign keys are dumped only through their root constraint, so

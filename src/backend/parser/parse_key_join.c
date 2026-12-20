@@ -29,13 +29,17 @@
 
 #include "postgres.h"
 
+#include "access/amapi.h"
 #include "access/genam.h"
+#include "access/hash.h"
 #include "access/htup_details.h"
 #include "access/relation.h"
 #include "catalog/dependency.h"
 #include "catalog/index.h"
 #include "catalog/indexing.h"
 #include "catalog/namespace.h"
+#include "catalog/pg_amop.h"
+#include "catalog/pg_amproc.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_constraint.h"
 #include "catalog/pg_inherits.h"
@@ -57,9 +61,11 @@
 #include "rewrite/rewriteHandler.h"
 #include "storage/lmgr.h"
 #include "utils/builtins.h"
+#include "utils/catcache.h"
 #include "utils/errcodes.h"
 #include "utils/fmgroids.h"
 #include "utils/injection_point.h"
+#include "utils/inval.h"
 #include "utils/lsyscache.h"
 #include "utils/rel.h"
 #include "utils/relcache.h"
@@ -79,6 +85,12 @@ typedef struct KeyJoinColumn
 	AttrNumber	surface_attno;
 	ParseNamespaceColumn *nscol;
 } KeyJoinColumn;
+
+typedef struct KeyJoinHashCandidate
+{
+	Oid			family;
+	Oid			lefttype;
+} KeyJoinHashCandidate;
 
 /*
  * KeyJoinReq
@@ -306,8 +318,14 @@ static Node *make_canonical_filter_conjunct(KeyJoinKeyPosition *keypos,
 											Node *value);
 static bool filter_operator_matches_key_position(OpExpr *op,
 												 KeyJoinKeyPosition *keypos,
-												 bool lock_operator);
-static bool filter_operator_is_compatible_equality(Oid opno, Oid keyop);
+											 bool lock_operator,
+											 List **membership_deps);
+static bool filter_operator_is_compatible_equality(Oid opno, Oid keyop,
+													 List **membership_deps);
+static bool lock_key_join_amop_member(Oid opno, Oid opfamily, Oid *amopid);
+static bool lock_key_join_amproc_member(Oid opfamily, Oid lefttype,
+										  Oid righttype, int16 procnum,
+										  Oid *amprocid);
 static bool list_contains_equal_node(List *list, Node *node);
 static List *append_dependencies_unique(List *dst, List *src);
 static List *append_dependency_unique(List *dependencies, Oid classId,
@@ -1755,7 +1773,7 @@ filter_conjunct_matches_key_positions(Node *conjunct, List *keyPositions)
 		param->paramtypmod != keypos->eqTypmod ||
 		param->paramcollid != keypos->collationOid)
 		return false;
-	if (!filter_operator_matches_key_position(op, keypos, false))
+	if (!filter_operator_matches_key_position(op, keypos, false, NULL))
 		return false;
 
 #ifdef USE_ASSERT_CHECKING
@@ -1826,7 +1844,7 @@ make_canonical_filter_conjunct(KeyJoinKeyPosition *keypos, int pos, OpExpr *op,
 	Assert(op != NULL);
 	Assert(value != NULL);
 	Assert(filter_value_allowed(value));
-	Assert(filter_operator_matches_key_position(op, keypos, false));
+	Assert(filter_operator_matches_key_position(op, keypos, false, NULL));
 
 	newop = copyObject(op);
 	set_opfuncid(newop);
@@ -1844,7 +1862,8 @@ make_canonical_filter_conjunct(KeyJoinKeyPosition *keypos, int pos, OpExpr *op,
  */
 static bool
 filter_operator_matches_key_position(OpExpr *op, KeyJoinKeyPosition *keypos,
-									 bool lock_operator)
+									 bool lock_operator,
+									 List **membership_deps)
 {
 	Node	   *left;
 	Node	   *right;
@@ -1908,7 +1927,8 @@ filter_operator_matches_key_position(OpExpr *op, KeyJoinKeyPosition *keypos,
 	result &= exprTypmod(left) == keypos->eqTypmod;
 	result &= exprCollation(left) == keypos->collationOid;
 	result &= filter_operator_is_compatible_equality(op->opno,
-													 keypos->eqOperator);
+													 keypos->eqOperator,
+													 membership_deps);
 	result &= collations_agree_on_equality(op->inputcollid,
 										   keypos->collationOid);
 
@@ -1919,27 +1939,226 @@ filter_operator_matches_key_position(OpExpr *op, KeyJoinKeyPosition *keypos,
  * filter_operator_is_compatible_equality
  *
  *		Check whether opno is itself an equality operator compatible with keyop.
+ *		When requested, lock and record the family membership rows used by
+ *		the proof.  The caller keeps those locks through fact publication.
  */
 static bool
-filter_operator_is_compatible_equality(Oid opno, Oid keyop)
+filter_operator_is_compatible_equality(Oid opno, Oid keyop,
+									   List **membership_deps)
 {
 	RegProcedure hash_proc;
+	List	   *interpretations;
 
 	if (opno == keyop)
 		return true;
 	if (!equality_ops_are_compatible(opno, keyop))
 		return false;
 
-	foreach_ptr(OpIndexInterpretation, interpretation,
-				get_op_index_interpretation(opno))
+	interpretations = get_op_index_interpretation(opno);
+	foreach_ptr(OpIndexInterpretation, interpretation, interpretations)
 	{
-		if (interpretation->cmptype != COMPARE_EQ)
+		Oid			family = interpretation->opfamily_id;
+		Oid			op_amopid;
+		Oid			key_amopid;
+		bool		still_equal = false;
+
+		if (interpretation->cmptype != COMPARE_EQ ||
+			!op_in_opfamily(keyop, family))
 			continue;
-		if (op_in_opfamily(keyop, interpretation->opfamily_id))
+		if (membership_deps == NULL)
 			return true;
+
+		/*
+		 * The family members, not just the operators or family, are the
+		 * evidence that the two equalities agree.  Lock both rows before
+		 * publishing a fact that depends on them.  Recheck after the locks,
+		 * since ALTER OPERATOR FAMILY may have changed a member meanwhile.
+		 */
+		if (!lock_key_join_amop_member(opno, family, &op_amopid) ||
+			!lock_key_join_amop_member(keyop, family, &key_amopid))
+			continue;
+		foreach_ptr(OpIndexInterpretation, current,
+						get_op_index_interpretation(opno))
+		{
+			if (current->opfamily_id == family &&
+				current->cmptype == COMPARE_EQ)
+			{
+				still_equal = true;
+				break;
+			}
+		}
+		if (!still_equal || !op_in_opfamily(keyop, family))
+			continue;
+
+		*membership_deps = append_dependency_unique(*membership_deps,
+												 AccessMethodOperatorRelationId,
+												 op_amopid);
+		*membership_deps = append_dependency_unique(*membership_deps,
+												 AccessMethodOperatorRelationId,
+												 key_amopid);
+		return true;
 	}
 
-	return get_op_hash_functions(opno, &hash_proc, NULL);
+	if (!get_op_hash_functions(opno, &hash_proc, NULL))
+		return false;
+	if (membership_deps == NULL)
+		return true;
+
+	/*
+	 * The hash fallback needs two independent witnesses: a common family
+	 * whose access method guarantees consistent equality, and a hash equality
+	 * member with its standard hash support function.  Keep the membership
+	 * and support rows as dependencies, so removing either rechecks a stored
+	 * proof.  Gather candidate OIDs before locking; syscache lists must not
+	 * be held across lock waits and invalidation processing.
+	 */
+	{
+		CatCList   *catlist;
+		List	   *common_families = NIL;
+		List	   *hash_candidates = NIL;
+		List	   *common_deps = NIL;
+		Oid			common_family = InvalidOid;
+		int			i;
+
+		catlist = SearchSysCacheList1(AMOPOPID, ObjectIdGetDatum(opno));
+		for (i = 0; i < catlist->n_members; i++)
+		{
+			Form_pg_amop form =
+				(Form_pg_amop) GETSTRUCT(&catlist->members[i]->tuple);
+
+			if (form->amoppurpose != AMOP_SEARCH)
+				continue;
+			if (op_in_opfamily(keyop, form->amopfamily) &&
+				GetIndexAmRoutineByAmId(form->amopmethod, false)->amconsistentequality &&
+				!list_member_oid(common_families, form->amopfamily))
+				common_families = lappend_oid(common_families,
+												   form->amopfamily);
+			if (form->amopmethod == HASH_AM_OID &&
+				form->amopstrategy == HTEqualStrategyNumber)
+			{
+				KeyJoinHashCandidate *candidate = palloc_object(KeyJoinHashCandidate);
+
+				candidate->family = form->amopfamily;
+				candidate->lefttype = form->amoplefttype;
+				hash_candidates = lappend(hash_candidates, candidate);
+			}
+		}
+		ReleaseSysCacheList(catlist);
+
+		foreach_oid(family, common_families)
+		{
+			Oid			op_amopid;
+			Oid			key_amopid;
+
+			if (!lock_key_join_amop_member(opno, family, &op_amopid) ||
+				!lock_key_join_amop_member(keyop, family, &key_amopid))
+				continue;
+			if (!GetIndexAmRoutineByAmId(get_opfamily_method(family),
+										   false)->amconsistentequality)
+				continue;
+			common_family = family;
+			common_deps = append_dependency_unique(common_deps,
+												 AccessMethodOperatorRelationId,
+												 op_amopid);
+			common_deps = append_dependency_unique(common_deps,
+												 AccessMethodOperatorRelationId,
+												 key_amopid);
+			break;
+		}
+		if (!OidIsValid(common_family))
+			return false;
+
+		foreach_ptr(KeyJoinHashCandidate, candidate, hash_candidates)
+		{
+			Oid			hash_amopid;
+			Oid			amprocid;
+
+			if (!lock_key_join_amop_member(opno, candidate->family,
+												 &hash_amopid) ||
+				!lock_key_join_amproc_member(candidate->family,
+												  candidate->lefttype,
+												  candidate->lefttype,
+												  HASHSTANDARD_PROC,
+												  &amprocid))
+				continue;
+			if (!get_op_hash_functions(opno, &hash_proc, NULL))
+				continue;
+
+			*membership_deps = append_dependencies_unique(*membership_deps,
+															common_deps);
+			*membership_deps = append_dependency_unique(*membership_deps,
+												 AccessMethodOperatorRelationId,
+												 hash_amopid);
+			*membership_deps = append_dependency_unique(*membership_deps,
+												 AccessMethodProcedureRelationId,
+												 amprocid);
+			return true;
+		}
+	}
+	return false;
+}
+
+/*
+ * Lock and confirm one pg_amop row observed in a compatibility proof.
+ */
+static bool
+lock_key_join_amop_member(Oid opno, Oid opfamily, Oid *amopid)
+{
+	HeapTuple	tuple;
+	Oid			memberoid;
+	bool		matches;
+
+	tuple = SearchSysCache3(AMOPOPID, ObjectIdGetDatum(opno),
+							CharGetDatum(AMOP_SEARCH), ObjectIdGetDatum(opfamily));
+	if (!HeapTupleIsValid(tuple))
+		return false;
+	memberoid = ((Form_pg_amop) GETSTRUCT(tuple))->oid;
+	ReleaseSysCache(tuple);
+
+	LockDatabaseObject(AccessMethodOperatorRelationId, memberoid, 0,
+					   AccessShareLock);
+	AcceptInvalidationMessages();
+	tuple = SearchSysCache3(AMOPOPID, ObjectIdGetDatum(opno),
+							CharGetDatum(AMOP_SEARCH), ObjectIdGetDatum(opfamily));
+	if (!HeapTupleIsValid(tuple))
+		return false;
+	matches = ((Form_pg_amop) GETSTRUCT(tuple))->oid == memberoid;
+	ReleaseSysCache(tuple);
+	if (matches)
+		*amopid = memberoid;
+	return matches;
+}
+
+/* Lock and confirm one pg_amproc row required by the hash fallback. */
+static bool
+lock_key_join_amproc_member(Oid opfamily, Oid lefttype, Oid righttype,
+							int16 procnum, Oid *amprocid)
+{
+	HeapTuple	tuple;
+	Oid			memberoid;
+	bool		matches;
+
+	tuple = SearchSysCache4(AMPROCNUM, ObjectIdGetDatum(opfamily),
+							ObjectIdGetDatum(lefttype), ObjectIdGetDatum(righttype),
+							Int16GetDatum(procnum));
+	if (!HeapTupleIsValid(tuple))
+		return false;
+	memberoid = ((Form_pg_amproc) GETSTRUCT(tuple))->oid;
+	ReleaseSysCache(tuple);
+
+	LockDatabaseObject(AccessMethodProcedureRelationId, memberoid, 0,
+					   AccessShareLock);
+	AcceptInvalidationMessages();
+	tuple = SearchSysCache4(AMPROCNUM, ObjectIdGetDatum(opfamily),
+							ObjectIdGetDatum(lefttype), ObjectIdGetDatum(righttype),
+							Int16GetDatum(procnum));
+	if (!HeapTupleIsValid(tuple))
+		return false;
+	matches = ((Form_pg_amproc) GETSTRUCT(tuple))->oid == memberoid;
+	ReleaseSysCache(tuple);
+	if (matches)
+		*amprocid = memberoid;
+	return matches;
 }
 
 static bool
@@ -3884,6 +4103,7 @@ add_filter_conjuncts(List **dst, List *keyPositions,
 	foreach_ptr(Node, conjunct, make_ands_implicit((Expr *) qual))
 	{
 		Node	   *canon = NULL;
+		List	   *membership_deps = NIL;
 
 		Assert(conjunct != NULL);
 		if (IsA(conjunct, OpExpr))
@@ -4016,7 +4236,8 @@ add_filter_conjuncts(List **dst, List *keyPositions,
 						Assert(leftvar->vartypmod == keypos->typmod);
 						Assert(leftvar->varcollid == keypos->collationOid);
 						if (filter_operator_matches_key_position(op, keypos,
-																 true))
+																 true,
+																 &membership_deps))
 							canon = make_canonical_filter_conjunct(keypos,
 																   pos,
 																   op, right);
@@ -4047,6 +4268,8 @@ add_filter_conjuncts(List **dst, List *keyPositions,
 			Assert(dependencies != NULL);
 			(void) collect_filter_expr_dependencies_walker(canon,
 														   dependencies);
+			*dependencies = append_dependencies_unique(*dependencies,
+															 membership_deps);
 			if (!list_contains_equal_node(*dst, canon))
 				*dst = lappend(*dst, canon);
 			continue;
