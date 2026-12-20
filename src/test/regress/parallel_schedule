@@ -106,6 +106,7 @@ test: select_views portals_p2 foreign_key dependency guc bitmapops combocid tsea
 test: key_join
 test: key_join_v17_bug_7
 test: key_join_v17_bug_8
+test: key_join_v17_bug_9
 
 # ----------
 # Another group of parallel tests (JSON related)
