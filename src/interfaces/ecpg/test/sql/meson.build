@@ -19,6 +19,7 @@ pgc_files = [
   'func',
   'indicators',
   'insupd',
+  'key_join_arrow',
   'oldexec',
   'parser',
   'prepareas',

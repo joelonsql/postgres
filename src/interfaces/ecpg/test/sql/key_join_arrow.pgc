@@ -1,0 +1,31 @@
+#include <stdio.h>
+
+EXEC SQL INCLUDE ../regression;
+
+int
+main(void)
+{
+  EXEC SQL BEGIN DECLARE SECTION;
+  int id = 0;
+  EXEC SQL END DECLARE SECTION;
+
+  EXEC SQL CONNECT TO REGRESSDB1;
+  EXEC SQL SET AUTOCOMMIT TO ON;
+
+  EXEC SQL CREATE TABLE ecpg_key_parent (id int PRIMARY KEY);
+  EXEC SQL CREATE TABLE ecpg_key_child
+    (parent_id int NOT NULL REFERENCES ecpg_key_parent(id));
+  EXEC SQL INSERT INTO ecpg_key_parent VALUES (42);
+  EXEC SQL INSERT INTO ecpg_key_child VALUES (42);
+
+  EXEC SQL SELECT p.id INTO :id
+    FROM ecpg_key_parent p JOIN ecpg_key_child c
+    FOR KEY p(id) <- c(parent_id);
+  printf("key join result: sqlcode=%ld id=%d\n", sqlca.sqlcode, id);
+
+  EXEC SQL DROP TABLE ecpg_key_child;
+  EXEC SQL DROP TABLE ecpg_key_parent;
+  EXEC SQL DISCONNECT ALL;
+
+  return 0;
+}
