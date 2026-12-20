@@ -3191,6 +3191,7 @@ add_query_rowcollapse_unique_fact(KeyJoinSurfaceFacts *result, Query *query,
 		if (!list_member_int(attnums, tle->resno))
 		{
 			Node	   *expr = (Node *) tle->expr;
+			List	   *aliases = NIL;
 			Oid			eqtype;
 			int32		eqtypmod;
 
@@ -3209,10 +3210,24 @@ add_query_rowcollapse_unique_fact(KeyJoinSurfaceFacts *result, Query *query,
 				usable = false;
 				break;
 			}
+			/*
+			 * Other output aliases of this grouped value share its
+			 * uniqueness, unless they are grouped separately under a
+			 * potentially different equality identity.
+			 */
+			foreach_node(TargetEntry, other, query->targetList)
+			{
+				if (other == tle ||
+					(query->groupingSets == NIL && !other->resjunk &&
+					 equal(other->expr, expr) &&
+					 get_sortgroupref_clause_noerr(other->ressortgroupref,
+													   clauses) == NULL))
+					aliases = lappend_int(aliases, other->resno);
+			}
 			attnums = lappend_int(attnums, tle->resno);
 			keypositions =
 				lappend(keypositions,
-						make_key_position(list_make1_int(tle->resno),
+						make_key_position(aliases,
 										  exprType(expr),
 										  exprTypmod(expr),
 										  exprCollation(expr),
