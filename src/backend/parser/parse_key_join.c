@@ -3874,6 +3874,56 @@ add_filter_conjuncts(List **dst, List *keyPositions,
 						 */
 						dst_attnums = filter_attrmap[srcattno];
 
+						/*
+						 * A subquery can expose the same direct Var under two
+						 * names.  A filter on an omitted alias still restricts
+						 * the surviving one.  Grouping sets are excluded because
+						 * they can null the aliases independently.
+						 */
+						if (dst_attnums == NIL &&
+							IsA(filter_jtnode, RangeTblRef))
+						{
+							RangeTblEntry *filter_rte =
+								rt_fetch(castNode(RangeTblRef,
+															filter_jtnode)->rtindex,
+										 filter_query->rtable);
+
+							if (filter_rte->rtekind == RTE_SUBQUERY &&
+								filter_rte->subquery->groupingSets == NIL)
+							{
+								TargetEntry *filtered_tle = NULL;
+								int			colno = 0;
+
+								foreach_node(TargetEntry, tle,
+											 filter_rte->subquery->targetList)
+								{
+									if (!tle->resjunk && ++colno == srcattno)
+									{
+										filtered_tle = tle;
+										break;
+									}
+								}
+								if (filtered_tle != NULL &&
+									direct_var_from_node((Node *)
+													filtered_tle->expr) != NULL)
+								{
+									colno = 0;
+									foreach_node(TargetEntry, tle,
+												 filter_rte->subquery->targetList)
+									{
+										if (tle->resjunk)
+											continue;
+										colno++;
+										if (equal(tle->expr,
+													  filtered_tle->expr))
+												dst_attnums =
+													list_concat(dst_attnums,
+															list_copy(filter_attrmap[colno]));
+									}
+								}
+							}
+						}
+
 						foreach_int(dstattno, dst_attnums)
 						{
 							int			keypos =
