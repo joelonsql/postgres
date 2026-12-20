@@ -78,6 +78,11 @@ $node->safe_psql('postgres',
 	  . "CREATE TABLE kjp (id int PRIMARY KEY);\n"
 	  . "CREATE TABLE kjc (p int REFERENCES kjp(id));\n");
 
+$node->safe_psql('postgres',
+	"CREATE SCHEMA key_join_private;\n"
+	  . "CREATE TABLE key_join_private.hidden (id int PRIMARY KEY);\n"
+	  . "CREATE ROLE key_join_no_schema_access;\n");
+
 # Arrange to capture, not discard, the interactive session's history output.
 # Put it in the test log directory, so that buildfarm runs capture the result
 # for possible debugging purposes.
@@ -401,6 +406,19 @@ check_completion("a\t", qr/a\x07?\)x" \) /,
 	"complete quoted column after disambiguation");
 
 clear_query();
+
+# A failed completion lookup must not poison an open transaction.  A role
+# without USAGE on the schema cannot resolve its relation with to_regclass().
+my $out = $h->query_until(qr/postgres=\*[>#] /, "BEGIN;\n");
+$out = $h->query_until(qr/postgres=\*> /,
+	"SET ROLE key_join_no_schema_access;\n");
+$out = $h->query_until(qr/postgres=[*!][>#] /,
+	"SELECT * FROM kjp p JOIN key_join_private.hidden h FOR KEY \t\025\n");
+$out = $h->query_until(qr/SELECT 1;.*postgres=[*!][>#] /s,
+	"SELECT 1;\n");
+like($out, qr/\r?\n1\r?\n/,
+	'FOR KEY completion preserves a transaction when schema lookup fails');
+$out = $h->query_until(qr/postgres=# /, "ROLLBACK;\n");
 
 # Send psql an explicit \q to shut it down, else pty won't close properly.
 $h->quit or die "psql returned $?";
