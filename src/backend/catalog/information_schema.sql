@@ -2535,7 +2535,7 @@ CREATE VIEW view_constraint_usage AS
             AND dc.classid = 'pg_catalog.pg_rewrite'::regclass
             AND dc.refclassid = 'pg_catalog.pg_constraint'::regclass
             AND dc.refobjsubid = 0
-            AND dc.deptype = 'k'
+            AND dc.deptype IN ('n', 'k')
          JOIN pg_constraint c ON c.oid = dc.refobjid
          JOIN pg_namespace nc ON nc.oid = c.connamespace
          JOIN pg_class r ON r.oid = c.conrelid
